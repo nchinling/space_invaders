@@ -1,0 +1,1048 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Space Invaders</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 0;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        height: 100vh;
+        background-color: #000;
+        font-family: Arial, sans-serif;
+      }
+      canvas {
+        border: 2px solid #fff;
+        background-color: #000;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="gameCanvas" width="800" height="600"></canvas>
+
+    <script>
+      // Canvas setup
+      const canvas = document.getElementById("gameCanvas");
+      const ctx = canvas.getContext("2d");
+
+      // Game state
+      const player = {
+        x: canvas.width / 2 - 15,
+        y: canvas.height - 50,
+        width: 30,
+        height: 40,
+        speed: 15,
+        stepInterval: 4,
+        stepTimer: 0,
+        alive: true,
+        deathTimer: 0,
+        deathDuration: 45,
+        respawnDelay: 90,
+      };
+
+      // Arrays and runtime state
+      const playerBullets = [];
+      const invaderBullets = [];
+      const invaders = [];
+      const bunkers = [];
+      const deathParticles = [];
+
+      let lives = 3;
+      let score = 0;
+      let level = 1;
+      let gameOver = false;
+      let gameOverMessage = "";
+      let gameOverSoundPlayed = false;
+      let waveTransition = false;
+      let waveMessage = "";
+      let waveMessageTimer = 0;
+      let invaderAnimationFrame = 0;
+      let invaderAnimationTimer = 0;
+      let shipAnimationTimer = 0;
+      let playerShootCooldown = 0;
+      const PLAYER_SHOOT_INTERVAL = 9;
+      let audioContext = null;
+      let masterGain = null;
+      let musicGain = null;
+      let musicNextNoteTime = 0;
+      let musicStepIndex = 0;
+
+      const musicSequence = [
+        392.0, 493.88, 587.33, 783.99, 659.25, 587.33, 493.88, 392.0, 440.0,
+        523.25, 659.25, 880.0, 783.99, 659.25, 523.25, 440.0,
+      ];
+
+      const invaderConfig = {
+        width: 30,
+        height: 25,
+        rows: 5,
+        cols: 11,
+        spacingX: 50,
+        spacingY: 50,
+        startX: 40,
+        startY: 30,
+        colors: ["#00FF00", "#FFFF00", "#FF0000", "#00FF00", "#FFFF00"],
+        direction: 1,
+        speed: 2,
+        stepSize: 8,
+        stepInterval: 18,
+        stepTimer: 0,
+        dropDistance: 30,
+      };
+
+      const bunkerConfig = {
+        count: 4,
+        cols: 14,
+        rows: 6,
+        cellSize: 4,
+        y: canvas.height - 150,
+      };
+
+      const ufo = {
+        active: false,
+        x: -60,
+        y: 45,
+        width: 48,
+        height: 20,
+        speed: 2.5,
+        direction: 1,
+        scoreValue: 100,
+        spawnCooldown: 300,
+      };
+
+      function isColliding(a, b) {
+        return (
+          a.x < b.x + b.width &&
+          a.x + a.width > b.x &&
+          a.y < b.y + b.height &&
+          a.y + a.height > b.y
+        );
+      }
+
+      function initializeAudio() {
+        if (audioContext) {
+          if (audioContext.state === "suspended") {
+            audioContext.resume();
+          }
+          return;
+        }
+
+        const AudioContextClass =
+          window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) {
+          return;
+        }
+
+        audioContext = new AudioContextClass();
+        masterGain = audioContext.createGain();
+        masterGain.gain.value = 0.08;
+        masterGain.connect(audioContext.destination);
+
+        musicGain = audioContext.createGain();
+        musicGain.gain.value = 0.0001;
+        musicGain.connect(masterGain);
+
+        musicNextNoteTime = audioContext.currentTime + 0.05;
+        musicStepIndex = 0;
+      }
+
+      function playTone({
+        type = "square",
+        startFrequency,
+        endFrequency = startFrequency,
+        duration = 0.12,
+        volume = 0.5,
+        when,
+        outputNode,
+      }) {
+        if (!audioContext || !masterGain) {
+          return;
+        }
+
+        const now = when ?? audioContext.currentTime;
+        const destination = outputNode || masterGain;
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+
+        oscillator.type = type;
+        oscillator.frequency.setValueAtTime(startFrequency, now);
+        oscillator.frequency.exponentialRampToValueAtTime(
+          Math.max(1, endFrequency),
+          now + duration,
+        );
+
+        gainNode.gain.setValueAtTime(0.0001, now);
+        gainNode.gain.exponentialRampToValueAtTime(volume, now + 0.01);
+        gainNode.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+        oscillator.connect(gainNode);
+        gainNode.connect(destination);
+        oscillator.start(now);
+        oscillator.stop(now + duration + 0.02);
+      }
+
+      function playShootSound() {
+        playTone({
+          type: "square",
+          startFrequency: 880,
+          endFrequency: 440,
+          duration: 0.07,
+          volume: 0.22,
+        });
+      }
+
+      function playExplosionSound() {
+        if (!audioContext || !masterGain) return;
+        const now = audioContext.currentTime;
+
+        // Bright descending chime — three stacked tones that decay quickly
+        [
+          { freq: 880, endFreq: 440, dur: 0.18, vol: 0.22, type: "sine" },
+          { freq: 660, endFreq: 220, dur: 0.22, vol: 0.18, type: "triangle" },
+          { freq: 440, endFreq: 110, dur: 0.28, vol: 0.14, type: "triangle" },
+        ].forEach(({ freq, endFreq, dur, vol, type }) => {
+          const osc = audioContext.createOscillator();
+          const gain = audioContext.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now);
+          osc.frequency.exponentialRampToValueAtTime(endFreq, now + dur);
+          gain.gain.setValueAtTime(vol, now);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+          osc.connect(gain);
+          gain.connect(masterGain);
+          osc.start(now);
+          osc.stop(now + dur + 0.01);
+        });
+
+        // Short noise burst for impact crunch
+        const bufSize = audioContext.sampleRate * 0.08;
+        const buffer = audioContext.createBuffer(
+          1,
+          bufSize,
+          audioContext.sampleRate,
+        );
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufSize; i++)
+          data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+        const noise = audioContext.createBufferSource();
+        const noiseGain = audioContext.createGain();
+        noiseGain.gain.setValueAtTime(0.12, now);
+        noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+        noise.buffer = buffer;
+        noise.connect(noiseGain);
+        noiseGain.connect(masterGain);
+        noise.start(now);
+      }
+
+      function playGameOverSound() {
+        playTone({
+          type: "triangle",
+          startFrequency: 330,
+          endFrequency: 180,
+          duration: 0.25,
+          volume: 0.22,
+        });
+
+        if (!audioContext || !masterGain) {
+          return;
+        }
+
+        const now = audioContext.currentTime;
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+        oscillator.type = "triangle";
+        oscillator.frequency.setValueAtTime(180, now + 0.18);
+        oscillator.frequency.exponentialRampToValueAtTime(70, now + 0.7);
+        gainNode.gain.setValueAtTime(0.0001, now + 0.18);
+        gainNode.gain.exponentialRampToValueAtTime(0.24, now + 0.24);
+        gainNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+        oscillator.connect(gainNode);
+        gainNode.connect(masterGain);
+        oscillator.start(now + 0.18);
+        oscillator.stop(now + 0.78);
+      }
+
+      function setBackgroundMusicActive(active) {
+        if (!audioContext || !musicGain) {
+          return;
+        }
+
+        const now = audioContext.currentTime;
+        const targetGain = active ? 0.42 : 0.0001;
+        musicGain.gain.cancelScheduledValues(now);
+        musicGain.gain.setValueAtTime(
+          Math.max(0.0001, musicGain.gain.value),
+          now,
+        );
+        musicGain.gain.exponentialRampToValueAtTime(targetGain, now + 0.2);
+      }
+
+      function scheduleBackgroundNote(frequency, when, accent = false) {
+        playTone({
+          type: "square",
+          startFrequency: frequency,
+          endFrequency: frequency * 0.98,
+          duration: 0.11,
+          volume: accent ? 0.18 : 0.11,
+          when,
+          outputNode: musicGain,
+        });
+
+        playTone({
+          type: "square",
+          startFrequency: frequency / 2,
+          endFrequency: frequency / 2,
+          duration: 0.08,
+          volume: accent ? 0.08 : 0.05,
+          when,
+          outputNode: musicGain,
+        });
+
+        if (accent) {
+          playTone({
+            type: "triangle",
+            startFrequency: frequency * 1.5,
+            endFrequency: frequency * 1.45,
+            duration: 0.07,
+            volume: 0.05,
+            when,
+            outputNode: musicGain,
+          });
+        }
+
+        if (musicStepIndex % 2 === 0) {
+          playTone({
+            type: "square",
+            startFrequency: frequency / 4,
+            endFrequency: frequency / 4,
+            duration: 0.06,
+            volume: 0.035,
+            when,
+            outputNode: musicGain,
+          });
+        }
+      }
+
+      function updateBackgroundMusic() {
+        if (!audioContext || !musicGain) {
+          return;
+        }
+
+        const shouldPlay = !gameOver;
+        setBackgroundMusicActive(shouldPlay);
+
+        if (!shouldPlay) {
+          return;
+        }
+
+        const stepDuration = Math.max(0.085, 0.13 - (level - 1) * 0.004);
+        const scheduleAheadTime = 0.25;
+
+        if (musicNextNoteTime === 0) {
+          musicNextNoteTime = audioContext.currentTime + 0.05;
+        }
+
+        while (
+          musicNextNoteTime <
+          audioContext.currentTime + scheduleAheadTime
+        ) {
+          const frequency =
+            musicSequence[musicStepIndex % musicSequence.length];
+          const accent = musicStepIndex % 4 === 0 || waveTransition;
+          scheduleBackgroundNote(frequency, musicNextNoteTime, accent);
+          musicNextNoteTime += stepDuration;
+          musicStepIndex += 1;
+        }
+      }
+
+      function initializeInvaders() {
+        invaders.length = 0;
+        for (let row = 0; row < invaderConfig.rows; row++) {
+          for (let col = 0; col < invaderConfig.cols; col++) {
+            invaders.push({
+              x: invaderConfig.startX + col * invaderConfig.spacingX,
+              y: invaderConfig.startY + row * invaderConfig.spacingY,
+              width: invaderConfig.width,
+              height: invaderConfig.height,
+              color: invaderConfig.colors[row],
+            });
+          }
+        }
+      }
+
+      function initializeBunkers() {
+        bunkers.length = 0;
+        const bunkerWidth = bunkerConfig.cols * bunkerConfig.cellSize;
+        const totalWidth = bunkerConfig.count * bunkerWidth;
+        const gap = (canvas.width - totalWidth) / (bunkerConfig.count + 1);
+
+        for (let i = 0; i < bunkerConfig.count; i++) {
+          const originX = gap + i * (bunkerWidth + gap);
+          const cells = [];
+
+          for (let row = 0; row < bunkerConfig.rows; row++) {
+            for (let col = 0; col < bunkerConfig.cols; col++) {
+              const inCornerCut =
+                (row < 2 && col < 2) ||
+                (row < 2 && col > bunkerConfig.cols - 3) ||
+                (row > bunkerConfig.rows - 3 &&
+                  col > bunkerConfig.cols / 2 - 2 &&
+                  col < bunkerConfig.cols / 2 + 1);
+
+              if (!inCornerCut) {
+                cells.push({
+                  x: originX + col * bunkerConfig.cellSize,
+                  y: bunkerConfig.y + row * bunkerConfig.cellSize,
+                  width: bunkerConfig.cellSize,
+                  height: bunkerConfig.cellSize,
+                  hp: 3,
+                });
+              }
+            }
+          }
+
+          bunkers.push({ cells });
+        }
+      }
+
+      function resetUfoState() {
+        ufo.active = false;
+        ufo.spawnCooldown = 300 + Math.floor(Math.random() * 300);
+      }
+
+      const keys = {
+        ArrowLeft: false,
+        ArrowRight: false,
+      };
+
+      const invaderSprites = [
+        [
+          "001100001100",
+          "000111111000",
+          "001111111100",
+          "011011110110",
+          "111111111111",
+          "101111111101",
+          "101001100101",
+          "001100001100",
+        ],
+        [
+          "001100001100",
+          "000111111000",
+          "001111111100",
+          "011011110110",
+          "111111111111",
+          "001111111100",
+          "011001100110",
+          "110000000011",
+        ],
+      ];
+
+      const shipSprite = [
+        "0000001111111111000000",
+        "0000011111111111100000",
+        "0001111111111111111000",
+        "0011111111111111111100",
+        "0111111101100110111110",
+        "1111111001100110011111",
+        "1111111111111111111111",
+        "0011111111111111111100",
+        "0001111111111111111000",
+        "0000011100000001110000",
+      ];
+
+      function drawPixelSprite(sprite, x, y, pixelSize, color) {
+        ctx.fillStyle = color;
+        for (let row = 0; row < sprite.length; row++) {
+          const line = sprite[row];
+          for (let col = 0; col < line.length; col++) {
+            if (line[col] === "1") {
+              ctx.fillRect(
+                x + col * pixelSize,
+                y + row * pixelSize,
+                pixelSize,
+                pixelSize,
+              );
+            }
+          }
+        }
+      }
+
+      document.addEventListener("keydown", (e) => {
+        initializeAudio();
+
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          keys[e.key] = true;
+        }
+
+        if (e.key === " ") {
+          e.preventDefault();
+          if (
+            !gameOver &&
+            !waveTransition &&
+            player.alive &&
+            playerShootCooldown <= 0
+          ) {
+            playShootSound();
+            playerBullets.push({
+              x: player.x + player.width / 2 - 2,
+              y: player.y,
+              width: 4,
+              height: 10,
+              speed: 8,
+            });
+            playerShootCooldown = PLAYER_SHOOT_INTERVAL;
+          }
+        }
+      });
+
+      document.addEventListener("keyup", (e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          keys[e.key] = false;
+        }
+      });
+
+      function drawInvader(invader) {
+        const sprite = invaderSprites[invaderAnimationFrame];
+        const pixelSize = 3.3;
+        const spriteWidth = sprite[0].length * pixelSize;
+        const spriteHeight = sprite.length * pixelSize;
+        const spriteX = invader.x + (invader.width - spriteWidth) / 2;
+        const spriteY = invader.y + (invader.height - spriteHeight) / 2;
+
+        drawPixelSprite(sprite, spriteX, spriteY, pixelSize, invader.color);
+
+        // Light glow to make each alien color pop on black background.
+        ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+        ctx.fillRect(spriteX, spriteY, spriteWidth, spriteHeight);
+      }
+
+      function drawInvaders() {
+        invaders.forEach((invader) => drawInvader(invader));
+      }
+
+      function drawBunkers() {
+        bunkers.forEach((bunker) => {
+          bunker.cells.forEach((cell) => {
+            if (cell.hp >= 3) {
+              ctx.fillStyle = "#6BFF6B";
+            } else if (cell.hp === 2) {
+              ctx.fillStyle = "#B7FF5A";
+            } else {
+              ctx.fillStyle = "#FFB347";
+            }
+            ctx.fillRect(cell.x, cell.y, cell.width, cell.height);
+          });
+        });
+      }
+
+      function drawUfo() {
+        if (!ufo.active) {
+          return;
+        }
+
+        ctx.fillStyle = "#FF3B3B";
+        ctx.fillRect(ufo.x + 6, ufo.y, ufo.width - 12, 6);
+        ctx.fillRect(ufo.x + 2, ufo.y + 6, ufo.width - 4, 6);
+        ctx.fillRect(ufo.x, ufo.y + 12, ufo.width, 5);
+        ctx.fillStyle = "#FFD94D";
+        ctx.fillRect(ufo.x + 10, ufo.y + 8, 5, 4);
+        ctx.fillRect(ufo.x + 20, ufo.y + 8, 5, 4);
+        ctx.fillRect(ufo.x + 30, ufo.y + 8, 5, 4);
+      }
+
+      function drawBullets() {
+        ctx.fillStyle = "#fff";
+        playerBullets.forEach((bullet) => {
+          ctx.fillRect(bullet.x, bullet.y, bullet.width, bullet.height);
+        });
+
+        ctx.fillStyle = "#ffff00";
+        invaderBullets.forEach((bullet) => {
+          ctx.fillRect(bullet.x, bullet.y, bullet.width, bullet.height);
+        });
+      }
+
+      function drawDeathParticles() {
+        deathParticles.forEach((particle) => {
+          ctx.fillStyle = `rgba(255, 255, 255, ${particle.life / particle.maxLife})`;
+          ctx.fillRect(particle.x, particle.y, particle.size, particle.size);
+        });
+      }
+
+      function drawWaveMessage() {
+        if (waveMessageTimer <= 0) {
+          return;
+        }
+        ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#7DFF8B";
+        ctx.font = "38px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText(waveMessage, canvas.width / 2, canvas.height / 2);
+        ctx.textAlign = "left";
+      }
+
+      function drawUI() {
+        ctx.fillStyle = "#fff";
+        ctx.font = "16px Arial";
+        ctx.fillText(`Lives: ${lives}`, 10, 20);
+        ctx.fillText(`Level: ${level}`, canvas.width / 2 - 40, 20);
+        ctx.fillText(`Score: ${score}`, canvas.width - 150, 20);
+      }
+
+      function drawGameOverScreen() {
+        ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff";
+        ctx.font = "40px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText(
+          gameOverMessage || "GAME OVER",
+          canvas.width / 2,
+          canvas.height / 2 - 40,
+        );
+        ctx.font = "20px Arial";
+        ctx.fillText(
+          `Final Score: ${score}`,
+          canvas.width / 2,
+          canvas.height / 2 + 20,
+        );
+        ctx.fillText(
+          "Press R to Restart",
+          canvas.width / 2,
+          canvas.height / 2 + 60,
+        );
+        ctx.textAlign = "left";
+      }
+
+      function drawShip() {
+        const pixelSize = 2.175;
+        const spriteWidth = shipSprite[0].length * pixelSize;
+        const spriteHeight = shipSprite.length * pixelSize;
+        const spriteX = player.x + (player.width - spriteWidth) / 2;
+        const spriteY = player.y + 9;
+
+        drawPixelSprite(shipSprite, spriteX, spriteY, pixelSize, "#E8F3FF");
+
+        // Cockpit accent.
+        ctx.fillStyle = "#6BD6FF";
+        ctx.fillRect(spriteX + 9 * pixelSize, spriteY + 2 * pixelSize, 6, 4);
+
+        // Engine flicker animation.
+        const flameOn = shipAnimationTimer % 12 < 6;
+        ctx.fillStyle = flameOn ? "#FFB347" : "#FF6B3D";
+        ctx.fillRect(
+          spriteX + 10 * pixelSize,
+          spriteY + spriteHeight,
+          4,
+          flameOn ? 6 : 4,
+        );
+      }
+
+      function draw() {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        drawInvaders();
+        drawBunkers();
+        drawUfo();
+        drawBullets();
+
+        if (player.alive) {
+          drawShip();
+        } else {
+          drawDeathParticles();
+        }
+
+        drawUI();
+        drawWaveMessage();
+
+        if (gameOver) {
+          drawGameOverScreen();
+        }
+      }
+
+      function updateInvaders() {
+        invaderConfig.stepTimer += 1;
+        shipAnimationTimer += 1;
+
+        if (invaderConfig.stepTimer < invaderConfig.stepInterval) {
+          return;
+        }
+        invaderConfig.stepTimer = 0;
+
+        invaderAnimationTimer += 1;
+        if (invaderAnimationTimer >= 1) {
+          invaderAnimationTimer = 0;
+          invaderAnimationFrame = invaderAnimationFrame === 0 ? 1 : 0;
+        }
+
+        invaders.forEach((invader) => {
+          invader.x += invaderConfig.direction * invaderConfig.stepSize;
+        });
+
+        let hitEdge = false;
+        for (const invader of invaders) {
+          if (
+            (invaderConfig.direction === 1 &&
+              invader.x + invader.width >= canvas.width) ||
+            (invaderConfig.direction === -1 && invader.x <= 0)
+          ) {
+            hitEdge = true;
+            break;
+          }
+        }
+
+        if (hitEdge) {
+          invaders.forEach((invader) => {
+            invader.y += invaderConfig.dropDistance;
+          });
+          invaderConfig.direction *= -1;
+        }
+
+        if (Math.random() < 0.015 && invaders.length > 0) {
+          const randomInvader =
+            invaders[Math.floor(Math.random() * invaders.length)];
+          invaderBullets.push({
+            x: randomInvader.x + randomInvader.width / 2 - 2,
+            y: randomInvader.y + randomInvader.height,
+            width: 4,
+            height: 10,
+            speed: 5,
+          });
+        }
+      }
+
+      function updateUfo() {
+        if (ufo.active) {
+          ufo.x += ufo.speed * ufo.direction;
+          if (ufo.direction === 1 && ufo.x > canvas.width + 60) {
+            resetUfoState();
+          }
+          if (ufo.direction === -1 && ufo.x < -ufo.width - 60) {
+            resetUfoState();
+          }
+          return;
+        }
+
+        if (ufo.spawnCooldown > 0) {
+          ufo.spawnCooldown -= 1;
+          return;
+        }
+
+        if (Math.random() < 0.003) {
+          ufo.active = true;
+          ufo.direction = Math.random() < 0.5 ? 1 : -1;
+          ufo.x = ufo.direction === 1 ? -ufo.width - 10 : canvas.width + 10;
+        }
+      }
+
+      function updateBullets() {
+        if (playerShootCooldown > 0) {
+          playerShootCooldown -= 1;
+        }
+
+        for (let i = playerBullets.length - 1; i >= 0; i--) {
+          playerBullets[i].y -= playerBullets[i].speed;
+          if (playerBullets[i].y < -20) {
+            playerBullets.splice(i, 1);
+          }
+        }
+
+        for (let i = invaderBullets.length - 1; i >= 0; i--) {
+          invaderBullets[i].y += invaderBullets[i].speed;
+          if (invaderBullets[i].y > canvas.height + 20) {
+            invaderBullets.splice(i, 1);
+          }
+        }
+      }
+
+      function triggerPlayerDeath() {
+        if (!player.alive || gameOver) {
+          return;
+        }
+
+        playExplosionSound();
+        player.alive = false;
+        player.deathTimer = 0;
+        lives -= 1;
+
+        const centerX = player.x + player.width / 2;
+        const centerY = player.y + player.height / 2;
+        for (let i = 0; i < 14; i++) {
+          const angle = (Math.PI * 2 * i) / 14;
+          const speed = 1.5 + Math.random() * 2.5;
+          deathParticles.push({
+            x: centerX,
+            y: centerY,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            size: 3,
+            life: 35,
+            maxLife: 35,
+          });
+        }
+      }
+
+      function updateDeathState() {
+        if (player.alive) {
+          return;
+        }
+
+        player.deathTimer += 1;
+        for (let i = deathParticles.length - 1; i >= 0; i--) {
+          const particle = deathParticles[i];
+          particle.x += particle.vx;
+          particle.y += particle.vy;
+          particle.life -= 1;
+          if (particle.life <= 0) {
+            deathParticles.splice(i, 1);
+          }
+        }
+
+        if (lives <= 0 && player.deathTimer >= player.deathDuration) {
+          gameOver = true;
+          gameOverMessage = "GAME OVER";
+          if (!gameOverSoundPlayed) {
+            playGameOverSound();
+            gameOverSoundPlayed = true;
+          }
+          return;
+        }
+
+        if (player.deathTimer >= player.respawnDelay && lives > 0) {
+          player.alive = true;
+          player.x = canvas.width / 2 - player.width / 2;
+          player.deathTimer = 0;
+          player.stepTimer = 0;
+          deathParticles.length = 0;
+          invaderBullets.length = 0;
+        }
+      }
+
+      function updateWaveTransition() {
+        if (!waveTransition) {
+          return;
+        }
+
+        waveMessageTimer -= 1;
+        if (waveMessageTimer <= 0) {
+          startNextWave();
+        }
+      }
+
+      function damageBunkersByBullet(bullet, bulletArray, bulletIndex) {
+        for (let b = 0; b < bunkers.length; b++) {
+          const bunker = bunkers[b];
+          for (let c = bunker.cells.length - 1; c >= 0; c--) {
+            const cell = bunker.cells[c];
+            if (isColliding(bullet, cell)) {
+              cell.hp -= 1;
+              if (cell.hp <= 0) {
+                bunker.cells.splice(c, 1);
+              }
+              bulletArray.splice(bulletIndex, 1);
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      function checkCollisions() {
+        for (let i = playerBullets.length - 1; i >= 0; i--) {
+          const bullet = playerBullets[i];
+
+          if (ufo.active && isColliding(bullet, ufo)) {
+            playerBullets.splice(i, 1);
+            ufo.active = false;
+            ufo.spawnCooldown = 360;
+            score += ufo.scoreValue;
+            playExplosionSound();
+            continue;
+          }
+
+          if (damageBunkersByBullet(bullet, playerBullets, i)) {
+            continue;
+          }
+
+          for (let j = invaders.length - 1; j >= 0; j--) {
+            if (isColliding(bullet, invaders[j])) {
+              playerBullets.splice(i, 1);
+              invaders.splice(j, 1);
+              score += 10;
+              playExplosionSound();
+              break;
+            }
+          }
+        }
+
+        for (let i = invaderBullets.length - 1; i >= 0; i--) {
+          const bullet = invaderBullets[i];
+
+          if (damageBunkersByBullet(bullet, invaderBullets, i)) {
+            continue;
+          }
+
+          if (player.alive && isColliding(bullet, player)) {
+            invaderBullets.splice(i, 1);
+            triggerPlayerDeath();
+          }
+        }
+
+        for (const invader of invaders) {
+          for (let b = 0; b < bunkers.length; b++) {
+            const bunker = bunkers[b];
+            for (let c = bunker.cells.length - 1; c >= 0; c--) {
+              if (isColliding(invader, bunker.cells[c])) {
+                bunker.cells.splice(c, 1);
+              }
+            }
+          }
+        }
+
+        for (const invader of invaders) {
+          if (invader.y + invader.height >= canvas.height) {
+            gameOver = true;
+            gameOverMessage = "INVADERS BREACHED EARTH";
+            if (!gameOverSoundPlayed) {
+              playGameOverSound();
+              gameOverSoundPlayed = true;
+            }
+            return;
+          }
+        }
+
+        if (!gameOver && !waveTransition && invaders.length === 0) {
+          waveTransition = true;
+          waveMessage = `WAVE ${level} CLEAR`;
+          waveMessageTimer = 80;
+          playerBullets.length = 0;
+          invaderBullets.length = 0;
+          resetUfoState();
+        }
+      }
+
+      function startNextWave() {
+        level += 1;
+        invaderConfig.speed += 0.5;
+        invaderConfig.stepInterval = Math.max(
+          6,
+          18 - Math.floor((level - 1) * 1.5),
+        );
+        invaderConfig.direction = 1;
+        invaderConfig.stepTimer = 0;
+        invaders.length = 0;
+        playerBullets.length = 0;
+        invaderBullets.length = 0;
+        waveTransition = false;
+        waveMessage = "";
+        waveMessageTimer = 0;
+        player.alive = true;
+        player.deathTimer = 0;
+        player.stepTimer = 0;
+        deathParticles.length = 0;
+        gameOverSoundPlayed = false;
+        initializeInvaders();
+        initializeBunkers();
+        resetUfoState();
+      }
+
+      function updatePlayer() {
+        if (!player.alive || waveTransition) {
+          player.stepTimer = 0;
+          return;
+        }
+
+        if (!keys.ArrowLeft && !keys.ArrowRight) {
+          player.stepTimer = 0;
+          return;
+        }
+
+        player.stepTimer += 1;
+        if (player.stepTimer < player.stepInterval) {
+          return;
+        }
+        player.stepTimer = 0;
+
+        if (keys.ArrowLeft && !keys.ArrowRight) {
+          player.x = Math.max(0, player.x - player.speed);
+        }
+        if (keys.ArrowRight && !keys.ArrowLeft) {
+          player.x = Math.min(
+            canvas.width - player.width,
+            player.x + player.speed,
+          );
+        }
+      }
+
+      function resetGame() {
+        invaders.length = 0;
+        playerBullets.length = 0;
+        invaderBullets.length = 0;
+        deathParticles.length = 0;
+        lives = 3;
+        score = 0;
+        level = 1;
+        gameOver = false;
+        gameOverMessage = "";
+        gameOverSoundPlayed = false;
+        waveTransition = false;
+        waveMessage = "";
+        waveMessageTimer = 0;
+        musicStepIndex = 0;
+        if (audioContext) {
+          musicNextNoteTime = audioContext.currentTime + 0.05;
+        }
+        player.x = canvas.width / 2 - player.width / 2;
+        player.alive = true;
+        player.deathTimer = 0;
+        player.stepTimer = 0;
+        invaderConfig.direction = 1;
+        invaderConfig.speed = 2;
+        invaderConfig.stepInterval = 18;
+        invaderConfig.stepTimer = 0;
+        initializeInvaders();
+        initializeBunkers();
+        resetUfoState();
+      }
+
+      function gameLoop() {
+        updateBackgroundMusic();
+
+        if (!gameOver) {
+          updateWaveTransition();
+          if (!waveTransition) {
+            updateInvaders();
+            updateUfo();
+            updatePlayer();
+            updateBullets();
+            checkCollisions();
+          }
+          updateDeathState();
+        }
+        draw();
+        requestAnimationFrame(gameLoop);
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "r" || e.key === "R") {
+          if (gameOver) {
+            resetGame();
+          }
+        }
+      });
+
+      initializeInvaders();
+      initializeBunkers();
+      resetUfoState();
+      gameLoop();
+    </script>
+  </body>
+</html>
